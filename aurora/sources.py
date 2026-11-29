@@ -1,11 +1,27 @@
 """Data fetchers: NOAA SWPC, Open-Meteo, MET Norway, NASA DONKI. Stdlib only."""
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from .model import median, newell
+
+# e.g. "N16E64", "S05W120". DONKI analysts record candidate footpoints in the
+# free-text note when the structured sourceLocation field is left blank
+# (common for limb/filament events). First match wins.
+_HELIO_RE = re.compile(r"\b([NS]\d{1,2}[EW]\d{1,3})\b")
+
+
+def _source_from(cme):
+    loc = (cme.get("sourceLocation") or "").strip()
+    if loc:
+        return loc, False
+    m = _HELIO_RE.search(cme.get("note") or "")
+    if m:
+        return m.group(1), True   # inferred=True
+    return "?", False
 
 SWPC = "https://services.swpc.noaa.gov"
 DONKI_CCMC = "https://kauai.ccmc.gsfc.nasa.gov/DONKI/WS/get"
@@ -276,9 +292,11 @@ def donki_cmes(days_back=4, window_before_h=12, window_after_h=72):
             launch = ptime(cme["startTime"])
         except (KeyError, ValueError):
             continue
+        source, source_inferred = _source_from(cme)
         out.append({
             "launch": launch,
-            "source": (cme.get("sourceLocation") or "").strip() or "?",
+            "source": source,
+            "source_inferred": source_inferred,
             "ar": cme.get("activeRegionNum"),
             "speed": analysis.get("speed"),
             "half_angle": analysis.get("halfAngle"),

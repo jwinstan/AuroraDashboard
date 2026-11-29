@@ -51,6 +51,14 @@ function alertRow(a, now) {
 const CME_TYPE_WORD = { S: "Slow", C: "Common", O: "Occasional", R: "Rare", ER: "Extreme" };
 
 function cmeImpact(c) {
+  // Glancing blows only couple a fraction of the CME flux rope into Earth's
+  // magnetosphere — cap severity at "warn" and reframe the impact text.
+  if (c.isGlancing === true) {
+    const kp = typeof c.kpPeak === "number" && c.kpPeak > 0
+      ? `Enlil wing forecast Kp ${c.kpPeak.toFixed(1)}`
+      : "weak flank impact";
+    return ["info", `${kp} — actual outcome usually below the wing forecast`];
+  }
   // Rough geoeffectiveness heuristic by shock speed, assuming favourable Bz.
   const v = c.speed || 0;
   if (v >= 1500) return ["critical", "likely G3–G4 if Bz turns south"];
@@ -98,25 +106,36 @@ function arrivalStatus(c, check, now) {
   };
 }
 
-// Headline classification uses Enlil's own impact flags, not just arrival time.
-// Enlil runs produce an Earth arrival time for borderline CMEs too, so a
-// populated arrival on its own doesn't mean the CME is heading at Earth.
+// Headline classification uses Enlil's own impact flags, not just arrival time
+// or Kp magnitude. A glancing blow routinely produces Kp 3-5, so a non-zero
+// Kp forecast doesn't make it a direct hit — isEarthGB wins.
 function cmeHeadline(c) {
   const arr = `${dayFmt(c.arrival)} UT ±${c.arrivalErrH.toFixed(0)} h`;
   const kp = typeof c.kpPeak === "number" && c.kpPeak > 0
     ? `, forecast Kp ${c.kpPeak.toFixed(1)}`
     : "";
-  // Direct hit: any run was non-glancing OR any run gave a Kp > 0.
-  if (c.isGlancing === false || (typeof c.kpPeak === "number" && c.kpPeak > 0)) {
+  if (c.isGlancing === true) {
+    return `Glancing-blow CME${kp}, closest approach ${arr}`;
+  }
+  if (c.isGlancing === false) {
     return `Earth-directed CME${kp}, arrival ${arr}`;
   }
-  if (c.isGlancing === true) {
-    return `Glancing-blow CME, minimal Earth impact — closest approach ${arr}`;
+  // isGlancing === null: no impact classification. Fall back to kp_peak as a
+  // weak directionality signal — Enlil only publishes Kp forecasts for runs
+  // that modelled Earth, so Kp > 0 is at least evidence of Earth-modelling.
+  if (typeof c.kpPeak === "number" && c.kpPeak > 0) {
+    return `Possible Earth impact${kp}, modelled arrival ${arr}`;
   }
-  // No impact classification and no Kp forecast — Enlil modelled an arrival
-  // but didn't flag direct/glancing. Could be a model-only test run or an
-  // off-ecliptic trajectory. Don't claim it's heading at Earth.
   return `CME in transit — direction not resolved, modelled arrival ${arr}`;
+}
+
+// Visible tag shown next to "CME" in the left column AND as a prefix on the
+// headline, so the direction classification can't be missed when scanning.
+function cmeTag(c) {
+  if (c.isGlancing === true) return { label: "GLANCING",  cls: "glancing" };
+  if (c.isGlancing === false) return { label: "EARTH-DIRECTED", cls: "earth" };
+  if (typeof c.kpPeak === "number" && c.kpPeak > 0) return { label: "POSSIBLE HIT", cls: "possible" };
+  return { label: "DIRECTION ?", cls: "unknown" };
 }
 
 function cmeRow(c, now, check) {
@@ -131,16 +150,17 @@ function cmeRow(c, now, check) {
     : "1 Enlil run (climatological ±)";
   const typeWord = CME_TYPE_WORD[c.type] || null;
   const statusLine = st.line ? `<div class="ev-status">${escapeHtml(st.line)}</div>` : "";
+  const tag = cmeTag(c);
   return `
     <div class="ev-row">
       <div class="ev-left">
         <span class="dot" style="background:${dot}"></span>
         <span class="ev-kind">CME</span>
-        <span class="ev-code">${escapeHtml(typeWord || "")}</span>
+        <span class="ev-tag ev-tag-${tag.cls}">${tag.label}</span>
       </div>
       <div class="ev-main">
         <div class="ev-headline">${escapeHtml(cmeHeadline(c))}</div>
-        <div class="ev-desc">${typeWord ? `${typeWord} CME` : "CME"} — ${impact} · launched ${dayFmt(c.launch)} UT from ${escapeHtml(c.source)}${ar} · ${speed} · ${uncertainty}</div>
+        <div class="ev-desc">${typeWord ? `${typeWord} CME` : "CME"} — ${impact} · launched ${dayFmt(c.launch)} UT from ${escapeHtml(c.source)}${c.sourceInferred ? " (inferred from analyst note)" : ""}${ar} · ${speed} · ${uncertainty}</div>
         ${statusLine}
       </div>
       <div class="ev-right">
@@ -157,9 +177,20 @@ function ensureStyle() {
     .ev-row { display: grid; grid-template-columns: 170px 1fr 120px; gap: 12px;
               align-items: start; padding: 8px 0; border-bottom: 1px solid var(--border); }
     .ev-row:last-child { border-bottom: none; }
-    .ev-left { display: flex; align-items: center; gap: 8px; }
+    .ev-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .ev-kind { font-weight: 600; font-size: 12px; letter-spacing: 0.3px; color: var(--text-primary); }
     .ev-code { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .ev-tag { font-size: 10px; font-weight: 700; letter-spacing: 0.6px;
+              padding: 2px 6px; border-radius: 3px; text-transform: uppercase;
+              border: 1px solid transparent; white-space: nowrap; }
+    .ev-tag-earth    { background: rgba(255, 90, 90, 0.18);  color: #ff8a8a;
+                       border-color: rgba(255, 90, 90, 0.45); }
+    .ev-tag-glancing { background: rgba(255, 180, 60, 0.18); color: #ffc55a;
+                       border-color: rgba(255, 180, 60, 0.50); }
+    .ev-tag-possible { background: rgba(130, 170, 255, 0.15); color: #9cc0ff;
+                       border-color: rgba(130, 170, 255, 0.40); }
+    .ev-tag-unknown  { background: rgba(160, 160, 160, 0.12); color: var(--text-muted);
+                       border-color: rgba(160, 160, 160, 0.30); }
     .ev-main { min-width: 0; }
     .ev-headline { font-size: 13px; color: var(--text-primary); }
     .ev-desc { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }

@@ -452,6 +452,19 @@ async function fetchCmes(qs) {
   return r;
 }
 
+// DONKI analysts record the candidate footpoint in the free-text note when the
+// structured sourceLocation field is left blank (common for limb/filament
+// events). First match wins. e.g. "N16E64", "S05W120".
+const HELIO_RE = /\b([NS]\d{1,2}[EW]\d{1,3})\b/;
+
+function sourceFrom(cme) {
+  const loc = (cme.sourceLocation || "").trim();
+  if (loc) return { source: loc, inferred: false };
+  const m = HELIO_RE.exec(cme.note || "");
+  if (m) return { source: m[1], inferred: true };
+  return { source: "?", inferred: false };
+}
+
 function cmesOut(data, source, now, windowBeforeH, windowAfterH) {
   const out = [];
   out._source = source;
@@ -465,9 +478,11 @@ function cmesOut(data, source, now, windowBeforeH, windowAfterH) {
     const latest = new Date(+now + windowAfterH * 3600e3);
     if (mid < earliest || mid > latest) continue;
     let launch; try { launch = ptime(cme.startTime); } catch { continue; }
+    const { source: src, inferred: srcInferred } = sourceFrom(cme);
     out.push({
       launch,
-      source: (cme.sourceLocation || "").trim() || "?",
+      source: src,
+      sourceInferred: srcInferred,
       ar: cme.activeRegionNum,
       speed: analysis.speed,
       halfAngle: analysis.halfAngle,

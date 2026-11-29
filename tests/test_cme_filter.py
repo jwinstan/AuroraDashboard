@@ -16,11 +16,12 @@ def _iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%MZ")
 
 
-def _cme(start, src, speed, enlil, ar=None):
+def _cme(start, src, speed, enlil, ar=None, note=""):
     return {
         "activityID": f"TEST-{start}",
         "startTime": _iso(start),
         "sourceLocation": src,
+        "note": note,
         "activeRegionNum": ar,
         "cmeAnalyses": [{
             "isMostAccurate": True,
@@ -125,6 +126,54 @@ def test_donki_cmes_classifies_three_branches():
     assert by_src["S20W60"]["kp_peak"] == 0
     assert by_src["?"]["is_glancing"] is None
     assert by_src["?"]["kp_peak"] is None
+
+
+def test_source_from_structured_field_preferred():
+    cme = {"sourceLocation": "N05W12", "note": "irrelevant mention of S10E60"}
+    src, inferred = sources._source_from(cme)
+    assert (src, inferred) == ("N05W12", False)
+
+
+def test_source_from_note_when_structured_empty():
+    # The actual Nov-28 07:24 UT DONKI entry had an empty sourceLocation but
+    # analyst note containing "centered around N16E64".
+    cme = {"sourceLocation": "",
+           "note": ("The best source candidate for this CME is some field "
+                    "line movement followed by dimming and localized "
+                    "brightening centered around N16E64 beginning around ...")}
+    src, inferred = sources._source_from(cme)
+    assert (src, inferred) == ("N16E64", True)
+
+
+def test_source_from_blank_when_nothing_available():
+    assert sources._source_from({}) == ("?", False)
+    assert sources._source_from({"note": "no helio coords here"}) == ("?", False)
+
+
+def test_donki_cmes_glancing_with_positive_kp_is_still_glancing():
+    """Regression: a glancing-blow CME with forecast Kp 5 was previously
+    promoted to 'Earth-directed' because the headline branch checked Kp > 0
+    before isGlancing. Glancing wins; Kp is just magnitude context."""
+    now = datetime.now(UTC)
+    launch = now - timedelta(hours=12)
+    arr = now + timedelta(hours=56)
+    # Mirror the real Nov-28 07:24 UT case: empty sourceLocation, candidate in
+    # note, isEarthGB true, kp_180 = 5.
+    cme = _cme(
+        launch, "", 827,
+        [{"estimatedShockArrivalTime": _iso(arr),
+          "isEarthGB": True,
+          "kp_90": 3, "kp_135": 4, "kp_180": 5}],
+        note="candidate N16E64 limb event",
+    )
+    with patch.object(sources, "fetch", return_value=[cme]):
+        out = sources.donki_cmes(days_back=2, window_before_h=24, window_after_h=96)
+    assert len(out) == 1
+    c = out[0]
+    assert c["is_glancing"] is True
+    assert c["kp_peak"] == 5
+    assert c["source"] == "N16E64"
+    assert c["source_inferred"] is True
 
 
 def test_donki_cmes_still_requires_an_arrival_time():
