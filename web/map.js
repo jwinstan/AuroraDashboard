@@ -11,7 +11,7 @@ import {
   darkness, ovationAt, verdict, toDipole, fromDipole,
   EDGE0, EDGE_SLOPE, MLT_AMP, MLT_MIN, POLE_WIDTH_BASE, POLE_WIDTH_PER_KP, P_CAP,
 } from "./model.js";
-import { kpInBin } from "./sources.js";
+import { kpInBin, kpPersisted } from "./sources.js";
 
 const WORLD_URL = "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json";
 
@@ -188,7 +188,11 @@ function auroraChanceAt(lat, lon, tMs, appData, cloudsAtHour) {
   if (dark === 0) return 0;  // daylight
 
   const bin = appData.fc ? kpInBin(appData.fc, tm) : null;
-  let kp = bin ? bin.kp : null;
+  let kp = bin && bin.kp != null ? bin.kp : null;
+  if (kp == null && appData.fc) {
+    const held = kpPersisted(appData.fc, tm);
+    if (held) kp = held.kp;
+  }
   if (appData.kn && (tm - now) < 2 * HOUR_MS) kp = Math.max(kp ?? 0, appData.kn.kp);
 
   let pg = kp != null ? pGeo(kp, mlat, m) : null;
@@ -504,7 +508,8 @@ function drawOvalEdges(ctx, tMs, appData) {
   // hour is within the first 2 h (same rule outlook() uses).
   let bin = null;
   for (const b of appData.fc) if (b.t <= t && t < new Date(+b.t + 3 * HOUR_MS)) { bin = b; break; }
-  let kp = bin ? bin.kp : null;
+  let kp = bin && bin.kp != null ? bin.kp : null;
+  if (kp == null) { const held = kpPersisted(appData.fc, t); if (held) kp = held.kp; }
   if (appData.kn && (tMs - Date.now()) < 2 * HOUR_MS) kp = Math.max(kp ?? 0, appData.kn.kp);
   if (kp == null) return;
 

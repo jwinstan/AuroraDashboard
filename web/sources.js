@@ -125,18 +125,55 @@ export async function solarWind() {
   };
 }
 
+const KP_BIN_MS = 3 * 3600e3;
+
+// Returns { bins, gaps }. `bins` is sorted by time and includes placeholder
+// entries { kp: null, obs: "gap" } for every missing 3-hour slot between real
+// rows — so a bar chart leaves blank space for the gap instead of silently
+// concatenating Nov 28 → Nov 30. `gaps` describes each missing stretch for the
+// Data problems panel. The NOAA file routinely drops the day between its last
+// "observed" row and its first "predicted" row during refresh.
 export async function kpForecast() {
-  const out = [];
+  const raw = [];
   for (const r of rows(await firstOf(URLS.kpFc))) {
     const kp = num(r, "kp", "Kp");
     if (kp === null) continue;
-    try { out.push({ t: ptime(r.time_tag), kp, obs: String(r.observed || "") }); } catch {}
+    try { raw.push({ t: ptime(r.time_tag), kp, obs: String(r.observed || "") }); } catch {}
   }
-  return out.sort((a, b) => a.t - b.t);
+  raw.sort((a, b) => a.t - b.t);
+  const bins = [], gaps = [];
+  for (let i = 0; i < raw.length; i++) {
+    bins.push(raw[i]);
+    const next = raw[i + 1];
+    if (!next) continue;
+    const dt = next.t - raw[i].t;
+    if (dt > KP_BIN_MS * 1.5) {
+      const from = new Date(+raw[i].t + KP_BIN_MS);
+      for (let t = +from; t < +next.t; t += KP_BIN_MS) {
+        bins.push({ t: new Date(t), kp: null, obs: "gap" });
+      }
+      gaps.push({ from, to: next.t });
+    }
+  }
+  return { bins, gaps };
 }
 
 export function kpInBin(fc, t) {
-  for (const b of fc) if (b.t <= t && t < new Date(+b.t + 3 * 3600e3)) return b;
+  const bins = Array.isArray(fc) ? fc : fc && fc.bins;
+  if (!bins) return null;
+  for (const b of bins) if (b.t <= t && t < new Date(+b.t + KP_BIN_MS)) return b;
+  return null;
+}
+
+// Nearest real-Kp bin at or before `t`. Used to hold Kp forward across the
+// NOAA refresh gap so pGeo doesn't collapse to null for a whole night.
+export function kpPersisted(fc, t) {
+  const bins = Array.isArray(fc) ? fc : fc && fc.bins;
+  if (!bins) return null;
+  for (let i = bins.length - 1; i >= 0; i--) {
+    const b = bins[i];
+    if (b.kp != null && b.t <= t) return b;
+  }
   return null;
 }
 
@@ -343,14 +380,34 @@ function cmePickAnalysis(analyses) {
   return best || analyses[analyses.length - 1];
 }
 
-function enlilArrivals(enlilList) {
-  const out = [];
+// Parse an enlilList into { arrivals, isGlancing, kpPeak }.
+//   isGlancing: true  if every run that classified Earth impact was a glancing blow;
+//               false if any run was a direct hit;
+//               null  if no run classified impact (treat as ambiguous).
+//   kpPeak    : max of kp_18/90/135/180 across runs, or null.
+function enlilSummary(enlilList) {
+  const arrivals = [];
+  const glancingVotes = [];
+  let kpPeak = null;
   for (const e of enlilList || []) {
     const s = e.estimatedShockArrivalTime;
-    if (!s) continue;
-    try { out.push(ptime(s)); } catch {}
+    if (s) { try { arrivals.push(ptime(s)); } catch {} }
+    if (typeof e.isEarthGB === "boolean") {
+      glancingVotes.push(e.isEarthGB);
+    } else {
+      for (const imp of e.impactList || []) {
+        if ((imp.location || "").trim().toLowerCase() === "earth") {
+          glancingVotes.push(Boolean(imp.isGlancingBlow));
+        }
+      }
+    }
+    for (const k of ["kp_18", "kp_90", "kp_135", "kp_180"]) {
+      const v = e[k];
+      if (typeof v === "number") kpPeak = kpPeak === null ? v : Math.max(kpPeak, v);
+    }
   }
-  return out.sort((a, b) => a - b);
+  const isGlancing = glancingVotes.length ? glancingVotes.every(Boolean) : null;
+  return { arrivals: arrivals.sort((a, b) => a - b), isGlancing, kpPeak };
 }
 
 function arrivalCentreHalfwidth(times) {
@@ -401,7 +458,7 @@ function cmesOut(data, source, now, windowBeforeH, windowAfterH) {
   for (const cme of data || []) {
     const analysis = cmePickAnalysis(cme.cmeAnalyses || []);
     if (!analysis) continue;
-    const arrivals = enlilArrivals(analysis.enlilList);
+    const { arrivals, isGlancing, kpPeak } = enlilSummary(analysis.enlilList);
     if (!arrivals.length) continue;
     const { mid, halfH } = arrivalCentreHalfwidth(arrivals);
     const earliest = new Date(+now - windowBeforeH * 3600e3);
@@ -419,6 +476,8 @@ function cmesOut(data, source, now, windowBeforeH, windowAfterH) {
       arrival: mid,
       arrivalErrH: halfH,
       nRuns: arrivals.length,
+      isGlancing,
+      kpPeak,
     });
   }
   return out.sort((a, b) => a.arrival - b.arrival);

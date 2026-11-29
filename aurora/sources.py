@@ -206,17 +206,37 @@ def _cme_pick_analysis(analyses):
     return analyses[-1] if analyses else None
 
 
-def _enlil_arrivals(enlil_list):
-    out = []
+def _enlil_summary(enlil_list):
+    """Parse an enlilList into (arrivals, is_glancing, kp_peak).
+
+    arrivals    : sorted list of Earth shock arrival times across runs.
+    is_glancing : True  if every run that classified Earth impact flagged a
+                        glancing blow;
+                  False if any run flagged a direct hit;
+                  None  if no run classified impact (treat as ambiguous).
+    kp_peak     : max of kp_18/90/135/180 across runs, or None.
+    """
+    arrivals, glancing_votes, kp_peak = [], [], None
     for e in enlil_list or []:
         s = e.get("estimatedShockArrivalTime")
-        if not s:
-            continue
-        try:
-            out.append(ptime(s))
-        except ValueError:
-            pass
-    return sorted(out)
+        if s:
+            try:
+                arrivals.append(ptime(s))
+            except ValueError:
+                pass
+        gb = e.get("isEarthGB")
+        if isinstance(gb, bool):
+            glancing_votes.append(gb)
+        else:
+            for imp in e.get("impactList") or []:
+                if (imp.get("location") or "").strip().lower() == "earth":
+                    glancing_votes.append(bool(imp.get("isGlancingBlow")))
+        for k in ("kp_18", "kp_90", "kp_135", "kp_180"):
+            v = e.get(k)
+            if isinstance(v, (int, float)):
+                kp_peak = v if kp_peak is None else max(kp_peak, v)
+    is_glancing = all(glancing_votes) if glancing_votes else None
+    return sorted(arrivals), is_glancing, kp_peak
 
 
 def _arrival_centre_halfwidth(times):
@@ -246,7 +266,7 @@ def donki_cmes(days_back=4, window_before_h=12, window_after_h=72):
         analysis = _cme_pick_analysis(cme.get("cmeAnalyses") or [])
         if analysis is None:
             continue
-        arrivals = _enlil_arrivals(analysis.get("enlilList"))
+        arrivals, is_glancing, kp_peak = _enlil_summary(analysis.get("enlilList"))
         if not arrivals:
             continue
         mid, half_h = _arrival_centre_halfwidth(arrivals)
@@ -267,6 +287,8 @@ def donki_cmes(days_back=4, window_before_h=12, window_after_h=72):
             "arrival": mid,
             "arrival_err_h": half_h,
             "n_runs": len(arrivals),
+            "is_glancing": is_glancing,
+            "kp_peak": kp_peak,
         })
     out.sort(key=lambda c: c["arrival"])
     return out

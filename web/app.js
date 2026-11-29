@@ -4,7 +4,7 @@ import {
   geomagLat, mlt, sunAlt, moonState, moonFactor, kpNeeded, pGeo, pClear, verdict,
   ovationAt, darkness, couplingLabel,
 } from "./model.js";
-import { solarWind, kpForecast, kpNow, ovation, clouds, kpInBin } from "./sources.js";
+import { solarWind, kpForecast, kpNow, ovation, clouds, kpInBin, kpPersisted } from "./sources.js";
 import { chart, sw, despike, niceStep, hourTicks } from "./charts.js";
 import { loadAacgm, setAacgmGrid } from "./aacgm.js";
 
@@ -42,14 +42,21 @@ function outlook(lat, lon, hours, d, cl) {
     const t = new Date(+t0 + i * H), tm = new Date(+t + H / 2);
     const sAlt = sunAlt(tm, lat, lon), dark = darkness(sAlt), m = mlt(tm, lat, lon);
     const bin = d.fc ? kpInBin(d.fc, tm) : null;
-    let kp = bin ? bin.kp : null;
+    let kp = bin && bin.kp != null ? bin.kp : null;
+    let obs = bin && bin.kp != null ? bin.obs : "";
+    // Hold the last real Kp forward across NOAA forecast gaps so the oval
+    // line stays continuous. Mark it so the table/tooltip can show the caveat.
+    if (kp == null && d.fc) {
+      const held = kpPersisted(d.fc, tm);
+      if (held) { kp = held.kp; obs = "persisted"; }
+    }
     if (d.kn && tm - now < 2 * H) kp = Math.max(kp ?? 0, d.kn.kp);
     let pg = kp !== null ? pGeo(kp, mlat, m) : null;
     if (ovp && tm - now < 1.5 * H) pg = Math.max(pg ?? 0, Math.min(Math.max(ovp[0], 0.5 * ovp[1]) / 100, P_CAP));
     const c = cl.get(+t) || null, pc = pClear(c);
     const [mAlt, mIll] = moonState(tm, lat, lon), mf = moonFactor(mAlt, mIll);
     const score = pg === null ? null : pg * dark * mf * (pc ?? 1);
-    out.push({ t, sAlt, dark, m, kp, obs: bin ? bin.obs : "", pg, c, pc, mAlt, mIll, mf, score });
+    out.push({ t, sAlt, dark, m, kp, obs, pg, c, pc, mAlt, mIll, mf, score });
   }
   return out;
 }
@@ -147,11 +154,17 @@ async function run() {
   $("updated").textContent = "Updating…";
   const errors = [];
   const safe = (p, name) => p.catch(e => { errors.push(`${name}: ${e.message}`); return null; });
-  const [swd, fc, kn, ov] = await Promise.all([
+  const [swd, fcRaw, kn, ov] = await Promise.all([
     safe(solarWind(), "L1 solar wind"), safe(kpForecast(), "Kp forecast"), safe(kpNow(), "Kp nowcast"), safe(ovation(), "OVATION"),
   ]);
+  const fc = fcRaw ? fcRaw.bins : null;
+  const fcGaps = fcRaw ? fcRaw.gaps : [];
+  for (const g of fcGaps) {
+    const fmt = t => t.toISOString().slice(0, 16).replace("T", " ");
+    errors.push(`Kp forecast gap ${fmt(g.from)}–${fmt(g.to)} UT · holding last observed Kp`);
+  }
   const cl = await clouds([[state.lat, state.lon]], $("csrc").value, $("cmodel").value, errors);
-  state.data = { sw: swd, fc, kn, ov, cl: cl.maps[0], clSrc: cl.src, errors, at: new Date() };
+  state.data = { sw: swd, fc, fcGaps, kn, ov, cl: cl.maps[0], clSrc: cl.src, errors, at: new Date() };
   // Expose for map.js (pro build only) so it can compute aurora chance per grid
   // cell and draw per-place dots.
   window.auroraApp = {
@@ -285,8 +298,14 @@ function render() {
       fmtY: v => `${v}`, nowX: nowIdx >= 0 ? nowIdx : null,
       xTicks: xs => xs.map((_, i) => i).filter(i => xs[i].getUTCHours() === 0),
       fmtX: t => t.toISOString().slice(5, 10),
-      series: [{ name: "Kp", type: "bar", color: "var(--series-1)", values: fcs.map(b => b.kp), colorAt: i => fcs[i].kp >= 4.67 ? "var(--warning)" : null }],
-      tip: i => { const b = fcs[i]; const g = b.kp >= 4.67 ? ` · G${Math.min(5, Math.floor(b.kp + 0.34) - 4)}` : ""; return `<b>${b.t.toISOString().slice(0, 16).replace("T", " ")}–${String((b.t.getUTCHours() + 3) % 24).padStart(2, "0")}:00 UT</b><br>Kp ${b.kp.toFixed(2)}${g} · ${b.obs || "–"}`; },
+      series: [{ name: "Kp", type: "bar", color: "var(--series-1)", values: fcs.map(b => b.kp), colorAt: i => fcs[i].kp != null && fcs[i].kp >= 4.67 ? "var(--warning)" : null }],
+      tip: i => {
+        const b = fcs[i];
+        const head = `<b>${b.t.toISOString().slice(0, 16).replace("T", " ")}–${String((b.t.getUTCHours() + 3) % 24).padStart(2, "0")}:00 UT</b>`;
+        if (b.kp == null) return `${head}<br>No forecast row (NOAA gap)`;
+        const g = b.kp >= 4.67 ? ` · G${Math.min(5, Math.floor(b.kp + 0.34) - 4)}` : "";
+        return `${head}<br>Kp ${b.kp.toFixed(2)}${g} · ${b.obs || "–"}`;
+      },
     });
   }
   $("errors").textContent = d.errors.length ? "Data problems:\n" + d.errors.map(e => "• " + e).join("\n") : "";

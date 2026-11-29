@@ -98,6 +98,27 @@ function arrivalStatus(c, check, now) {
   };
 }
 
+// Headline classification uses Enlil's own impact flags, not just arrival time.
+// Enlil runs produce an Earth arrival time for borderline CMEs too, so a
+// populated arrival on its own doesn't mean the CME is heading at Earth.
+function cmeHeadline(c) {
+  const arr = `${dayFmt(c.arrival)} UT ±${c.arrivalErrH.toFixed(0)} h`;
+  const kp = typeof c.kpPeak === "number" && c.kpPeak > 0
+    ? `, forecast Kp ${c.kpPeak.toFixed(1)}`
+    : "";
+  // Direct hit: any run was non-glancing OR any run gave a Kp > 0.
+  if (c.isGlancing === false || (typeof c.kpPeak === "number" && c.kpPeak > 0)) {
+    return `Earth-directed CME${kp}, arrival ${arr}`;
+  }
+  if (c.isGlancing === true) {
+    return `Glancing-blow CME, minimal Earth impact — closest approach ${arr}`;
+  }
+  // No impact classification and no Kp forecast — Enlil modelled an arrival
+  // but didn't flag direct/glancing. Could be a model-only test run or an
+  // off-ecliptic trajectory. Don't claim it's heading at Earth.
+  return `CME in transit — direction not resolved, modelled arrival ${arr}`;
+}
+
 function cmeRow(c, now, check) {
   const [impSev, impact] = cmeImpact(c);
   const st = arrivalStatus(c, check, now);
@@ -118,7 +139,7 @@ function cmeRow(c, now, check) {
         <span class="ev-code">${escapeHtml(typeWord || "")}</span>
       </div>
       <div class="ev-main">
-        <div class="ev-headline">Earth-directed CME, arrival ${dayFmt(c.arrival)} UT ±${c.arrivalErrH.toFixed(0)} h</div>
+        <div class="ev-headline">${escapeHtml(cmeHeadline(c))}</div>
         <div class="ev-desc">${typeWord ? `${typeWord} CME` : "CME"} — ${impact} · launched ${dayFmt(c.launch)} UT from ${escapeHtml(c.source)}${ar} · ${speed} · ${uncertainty}</div>
         ${statusLine}
       </div>
