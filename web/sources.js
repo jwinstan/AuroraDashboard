@@ -498,6 +498,112 @@ function cmesOut(data, source, now, windowBeforeH, windowAfterH) {
   return out.sort((a, b) => a.arrival - b.arrival);
 }
 
+// Substorm watch — detect sustained Bz-south windows at L1 that load the
+// magnetotail toward an auroral substorm. Physical cue: Bz < ~-3 nT for 15+ min
+// with Bt above a minimum floor; typical lag from loading start to onset is
+// 30-60 min (Dungey cycle plus near-Earth tail reconnection trigger).
+// The Dec 10 2026 event validated this: 40+ min Bz south ~19 UT then 2+ h
+// sustained 21-00 UT, substorm onset ~22-23 UT, visible 00-01 Tromsø local.
+const SUBSTORM_BZ_THRESH = -3;    // nT, Bz south threshold for "loading"
+const SUBSTORM_BT_MIN    = 3;     // nT, below this the driving is anaemic
+const SUBSTORM_LOAD_MIN  = 15;    // min of sustained south -> LOADING
+const SUBSTORM_IMMINENT  = 30;    // min of sustained south -> IMMINENT
+const SUBSTORM_ONSET_LAG = 45;    // min, typical lag from loading start to onset
+const SUBSTORM_RECENT_ONSET_WIN = 20;  // min after Bz-N rotation to call ONSET
+
+// Classify L1 state into quiet / weak / loading / imminent / onset.
+// Input: series = { mag: [[t_ms, bt, bz], ...] }, now = Date.
+// Output: { status, headline, detail, loadStart, nowBz, nowBt }.
+export function substormWatch(series, now) {
+  if (!series || !series.mag || series.mag.length < 5) {
+    return { status: "nodata", headline: "L1 data unavailable", detail: "" };
+  }
+  const nowMs = +now;
+  const winStart = nowMs - 60 * 60e3;
+  const samples = series.mag.filter(s => s[0] >= winStart && s[0] <= nowMs);
+  if (samples.length < 5) {
+    return { status: "nodata", headline: "L1 series too short for substorm watch", detail: "" };
+  }
+  const latest = samples[samples.length - 1];
+  const nowBz = latest[2], nowBt = latest[1];
+  // Find the most recent continuous run where Bz < threshold. Walk back from
+  // the end, skip any trailing "recovery" samples where Bz >= threshold, then
+  // measure the run that preceded it. Allow up to 2 above-threshold spikes
+  // inside the run to absorb 1-min noise.
+  let i = samples.length - 1;
+  while (i >= 0 && samples[i][2] >= SUBSTORM_BZ_THRESH) i--;
+  if (i < 0) {
+    return {
+      status: "quiet",
+      headline: `Quiet — L1 Bz ${nowBz >= 0 ? "+" : ""}${nowBz.toFixed(1)} nT`,
+      detail: `No sustained southward driving in the last hour. Bt ${nowBt.toFixed(1)} nT.`,
+      loadStart: null, nowBz, nowBt,
+    };
+  }
+  const runEndMs = samples[i][0];
+  let runStartIdx = i;
+  let gap = 0;
+  for (let j = i - 1; j >= 0; j--) {
+    if (samples[j][2] < SUBSTORM_BZ_THRESH) { runStartIdx = j; gap = 0; }
+    else if (++gap > 2) break;
+  }
+  const runStartMs = samples[runStartIdx][0];
+  const runDurMin = (runEndMs - runStartMs) / 60e3;
+  const minSinceRunEnd = (nowMs - runEndMs) / 60e3;
+  const runSamples = samples.slice(runStartIdx);
+  const bts = runSamples.map(s => s[1]).sort((a, b) => a - b);
+  const medBt = bts[Math.floor(bts.length / 2)];
+  const minBz = runSamples.reduce((m, s) => Math.min(m, s[2]), Infinity);
+  const btOk = medBt >= SUBSTORM_BT_MIN;
+  const nowSouth = nowBz < SUBSTORM_BZ_THRESH;
+
+  if (!nowSouth && runDurMin >= SUBSTORM_IMMINENT && btOk && minSinceRunEnd < SUBSTORM_RECENT_ONSET_WIN) {
+    return {
+      status: "onset",
+      headline: `Substorm in progress — Bz rotated N ${minSinceRunEnd.toFixed(0)} min ago after ${runDurMin.toFixed(0)} min of loading`,
+      detail: `Expansion phase likely; bright structured aurora expected now at high latitudes. Loading reached Bz ${minBz.toFixed(1)} nT, median Bt ${medBt.toFixed(1)} nT.`,
+      loadStart: new Date(runStartMs), nowBz, nowBt,
+    };
+  }
+  if (nowSouth && runDurMin >= SUBSTORM_IMMINENT && btOk) {
+    const etaMin = (runStartMs + SUBSTORM_ONSET_LAG * 60e3 - nowMs) / 60e3;
+    return {
+      status: "imminent",
+      headline: etaMin > 0
+        ? `Substorm likely — onset in ~${Math.max(0, etaMin).toFixed(0)} min`
+        : `Substorm likely — onset any time now`,
+      detail: `L1 Bz south for ${runDurMin.toFixed(0)} min, min ${minBz.toFixed(1)} nT. Median Bt ${medBt.toFixed(1)} nT. Magnetotail is loaded; watch for rapid brightening and pink/red colour.`,
+      loadStart: new Date(runStartMs), nowBz, nowBt,
+    };
+  }
+  if (nowSouth && runDurMin >= SUBSTORM_LOAD_MIN && btOk) {
+    const etaFrom = Math.max(0, (runStartMs + SUBSTORM_ONSET_LAG * 60e3 - nowMs) / 60e3);
+    return {
+      status: "loading",
+      headline: `Loading — Bz south for ${runDurMin.toFixed(0)} min`,
+      detail: `If sustained, substorm onset expected in ~${etaFrom.toFixed(0)}–${(etaFrom + 30).toFixed(0)} min. Bz ${nowBz.toFixed(1)} nT, Bt ${nowBt.toFixed(1)} nT.`,
+      loadStart: new Date(runStartMs), nowBz, nowBt,
+    };
+  }
+  if (nowSouth || runDurMin >= 5) {
+    return {
+      status: "weak",
+      headline: nowSouth
+        ? `Weak driving — Bz south ${runDurMin.toFixed(0)} min, below threshold`
+        : `Weak driving — Bz ${nowBz >= 0 ? "+" : ""}${nowBz.toFixed(1)} nT`,
+      detail: `Bt ${nowBt.toFixed(1)} nT ${btOk ? "(ok)" : "(low)"}. Need sustained Bz < ${SUBSTORM_BZ_THRESH} nT and Bt ≥ ${SUBSTORM_BT_MIN} nT for substorm loading.`,
+      loadStart: null, nowBz, nowBt,
+    };
+  }
+  return {
+    status: "quiet",
+    headline: `Quiet — L1 Bz ${nowBz >= 0 ? "+" : ""}${nowBz.toFixed(1)} nT`,
+    detail: `No sustained southward driving in the last hour. Bt ${nowBt.toFixed(1)} nT.`,
+    loadStart: null, nowBz, nowBt,
+  };
+}
+
+
 // Raw RTSW time series for use by downstream detectors (e.g. CME arrival check).
 // Returns the full ~24 h that NOAA serves; both arrays are time-sorted ascending.
 //   mag:  [[t_ms, bt, bz], ...]

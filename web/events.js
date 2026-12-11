@@ -1,7 +1,7 @@
 // Renders the "Active events" card: recent SWPC alerts + DONKI CME arrivals.
 // One uniform row layout for alerts + CMEs so columns align.
 
-import { swpcAlerts, donkiCmes, rtswSeries, cmeArrivalCheck } from "./sources.js";
+import { swpcAlerts, donkiCmes, rtswSeries, cmeArrivalCheck, substormWatch } from "./sources.js";
 
 const utFmt = t => t.toISOString().slice(11, 16);
 const dayFmt = t => t.toISOString().slice(5, 10) + " " + utFmt(t);
@@ -203,6 +203,14 @@ function ensureStyle() {
     .ev-sep { margin: 6px 0 2px; font-size: 12px; color: var(--text-muted);
               text-transform: uppercase; letter-spacing: 0.5px; }
     .ev-empty { padding: 8px 0; color: var(--text-secondary); font-size: 13px; }
+    .sw-banner { padding: 8px 10px; margin: 0 0 10px; border-left: 3px solid;
+                 background: rgba(255,255,255,0.025); border-radius: 2px; }
+    .sw-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .sw-tag { font-size: 10px; font-weight: 700; letter-spacing: 0.8px;
+              padding: 2px 6px; border-radius: 3px; border: 1px solid;
+              text-transform: uppercase; white-space: nowrap; }
+    .sw-headline { font-size: 13px; color: var(--text-primary); font-weight: 600; }
+    .sw-detail { font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
     @media (max-width: 620px) {
       .ev-row { grid-template-columns: 1fr; }
       .ev-right { text-align: left; }
@@ -211,15 +219,47 @@ function ensureStyle() {
   document.head.appendChild(s);
 }
 
+const SW_COLOR = {
+  quiet:    "var(--text-muted)",
+  weak:     "var(--text-muted)",
+  loading:  "var(--warning)",
+  imminent: "var(--serious)",
+  onset:    "var(--critical)",
+  nodata:   "var(--text-muted)",
+};
+const SW_LABEL = {
+  quiet: "QUIET", weak: "WEAK", loading: "LOADING",
+  imminent: "IMMINENT", onset: "SUBSTORM", nodata: "NO DATA",
+};
+
+function substormBanner(watch) {
+  if (!watch || watch.status === "nodata") return "";
+  const c = SW_COLOR[watch.status] || "var(--text-muted)";
+  const label = SW_LABEL[watch.status] || "L1";
+  return `
+    <div class="sw-banner" style="border-left-color:${c}">
+      <div class="sw-row">
+        <span class="sw-tag" style="color:${c};border-color:${c}">${label}</span>
+        <span class="sw-headline">${escapeHtml(watch.headline)}</span>
+      </div>
+      <div class="sw-detail">${escapeHtml(watch.detail)}</div>
+    </div>`;
+}
+
 function renderEvents(card, body, alerts, cmes, errs, series) {
   const now = new Date();
-  if (!alerts.length && !cmes.length && !errs.length) {
+  const watch = series ? substormWatch(series, now) : null;
+  const substormActive = watch && (watch.status === "loading" || watch.status === "imminent" || watch.status === "onset");
+  if (!alerts.length && !cmes.length && !errs.length && !substormActive) {
     card.style.display = "none";
     return;
   }
   card.style.display = "";
   ensureStyle();
   const parts = [];
+  if (watch && watch.status !== "nodata" && watch.status !== "quiet") {
+    parts.push(substormBanner(watch));
+  }
   parts.push(`<div class="ev-sep">SWPC — last 48 h</div>`);
   if (alerts.length) {
     // Dedupe by headline (SWPC often re-issues the same alert): keep latest.
